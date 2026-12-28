@@ -1,0 +1,43 @@
+# Verbatim text to pull from shangliy/veriloop-harness@v0.3.0. See Harness Lens CONTRIBUTING.md.
+artifacts:
+  - id: system_prompt
+    title: Base system prompt (build_system_prompt)
+    kind: system_prompt
+    assembled: true
+    note: "Template-assembled in Python (`strategy.py`) with the resolved working directory and default bash timeout."
+    fragments:
+      - path: src/veriloop_harness/strategy.py
+        start: "def build_system_prompt("
+        end: 'f"{repo_line}{wd_line}"'
+        trim_markers: false
+        label: "build_system_prompt"
+  - id: finish_gate_prompt
+    title: Optional pre-finish verification prompt (FINISH_GATE_PROMPT)
+    kind: mode_prompt
+    note: "Used only when `FINISH_GATE_ENABLED = True` (defaults to `False` in v0.3.0)."
+    fragments:
+      - path: src/veriloop_harness/strategy.py
+        start: "FINISH_GATE_PROMPT: str = ("
+        end: ")"
+        trim_markers: false
+        label: "FINISH_GATE_PROMPT"
+  - id: compaction_prompt
+    title: Continuation checkpoint compaction prompt (COMPACTION_PROMPT)
+    kind: compaction_prompt
+    note: "Sent to the same frozen model without tools when context crosses min(0.85 * w, w - 32768) or on overflow."
+    fragments:
+      - path: src/veriloop_harness/compaction.py
+        start: "COMPACTION_PROMPT = ("
+        end: ")"
+        trim_markers: false
+        label: "COMPACTION_PROMPT"
+  - id: tool_descriptions
+    title: Built-in canonical 4-tool JSON Schemas (TOOL_SCHEMAS)
+    kind: tool_descriptions
+    note: "Always-loaded JSON Schema definitions for bash, read, edit, and write."
+    fragments:
+      - path: src/veriloop_harness/tools.py
+        start: "TOOL_SCHEMAS: tuple[dict[str, Any], ...] = ("
+        end: "_PATH_ALIASES ="
+        trim_markers: true
+        label: "TOOL_SCHEMAS"

@@ -1,0 +1,157 @@
+id: veriloop-harness
+name: "VeriLoop Harness"
+vendor: "VeriLoop"
+tagline: "Zero-dependency Python coding-agent harness with 4 canonical tools, reasoning pass-through, bwrap isolation, ATIF-v1.7 export, and persona-org RSI lineage."
+repo: shangliy/veriloop-harness
+license: "Apache-2.0"
+language: "Python"
+source_kind: open
+surfaces: [ cli-tui, sdk ]
+ref: "v0.3.0"
+sha: "0000000000000000000000000000000000000000"
+snapshot_date: "2026-12-28"
+enabled: true
+derived_from: []
+notes:
+  - "Zero third-party runtime dependencies (Python 3.10+ stdlib only). Replace `sha` with the pinned 40-char GitHub commit SHA upon publishing the public `shangliy/veriloop-harness` release tag."
+  - "Supports both OpenAI Chat Completions (preserving `reasoning_content` across tool turns) and native Google Gemini Function Calling (preserving `thoughtSignature` parts)."
+  - "Emits Harbor ATIF-v1.7 trajectories natively via `--atif-out`."
+
+dimensions:
+  system_prompt:
+    headline: "Template-assembled 22-line system prompt covering 4 canonical tools and workspace path"
+    summary: |
+      `build_system_prompt()` in `strategy.py` assembles a concise system prompt naming the four built-in tools (`bash`, `read`, `edit`, `write`), foreground test vs. background daemon rules, parallel tool calling guidance, and the resolved working directory. There are no per-model prompt variants; the same prompt is sent across OpenAI-compatible and Gemini routes. An optional `FINISH_GATE_PROMPT` exists in `strategy.py` (off by default).
+    fields:
+      construction: template
+      identity: "You are veriloop-harness, an autonomous software engineering agent working in a terminal."
+      per_model: false
+      override: "Modify `strategy.build_system_prompt` in SDK usage; no CLI flag override in v0.3.0"
+      modes: [ "COMPACTION_PROMPT (compaction checkpoint)", "FINISH_GATE_PROMPT (optional pre-finish checklist, off by default)" ]
+    refs:
+      - { path: src/veriloop_harness/strategy.py, lines: "26-48", anchor: "def build_system_prompt", note: "Core system prompt builder" }
+      - { path: src/veriloop_harness/strategy.py, lines: "18-24", anchor: "FINISH_GATE_ENABLED: bool = False", note: "Optional finish gate defaults to off" }
+
+  tools:
+    headline: "4 canonical JSON-Schema tools (bash, read, edit, write) with cross-harness argument aliasing"
+    summary: |
+      `TOOL_SCHEMAS` exposes four always-loaded tools: `bash`, `read`, `edit`, and `write`. All four normalize common cross-harness argument aliases (`file_path`, `cmd`, `old_string`, `new_string`) before execution. Multiple tool calls returned in a single assistant turn are executed sequentially in one observation batch, and all four are exposed without deferred tool loading.
+    fields:
+      definition_style: "Inline JSON Schema dicts in `tools.TOOL_SCHEMAS`, auto-translated to Gemini `functionDeclarations` on Gemini routes"
+      default_count: 4
+      deferred_loading: false
+      deferred_default: false
+      parallel_calls: true
+    tools:
+      - { name: bash, category: shell, default: true, note: "File-backed stdout/stderr, 1/3-head + 2/3-tail truncation, CR collapse, daemon survival" }
+      - { name: read, category: read, default: true, note: "1-based line-numbered ranges (default 250 lines, explicit up to 2000 lines / 50 KB) plus bounded PNG/JPEG multimodal image capture when enabled" }
+      - { name: edit, category: edit, default: true, note: "Atomic single or multi-edit exact replacement with closest-line mismatch hints" }
+      - { name: write, category: write, default: true, note: "Create or overwrite file, creating parent directories" }
+    refs:
+      - { path: src/veriloop_harness/tools.py, lines: "44-133", anchor: "TOOL_SCHEMAS: tuple[dict[str, Any], ...] =", note: "Canonical 4-tool definitions" }
+      - { path: src/veriloop_harness/tools.py, lines: "134-142", anchor: "_PATH_ALIASES =", note: "Cross-harness argument aliases" }
+      - { path: src/veriloop_harness/images.py, lines: "25-55", anchor: "def _capture(root: Path, path: Path) -> bytes:", note: "Bounded no-follow image capture for multimodal read" }
+      - { path: src/veriloop_harness/agent.py, lines: "400-425", anchor: "for tc in resp.tool_calls:", note: "Executes all tool calls issued in a turn" }
+
+  edit_format:
+    headline: "Atomic exact-match str-replace (single or multi-edit) plus whole-file write"
+    summary: |
+      `tool_edit()` accepts either a single `(oldText, newText)` pair or an atomic `edits` array applied all-or-nothing to one file. Each `oldText` must match uniquely; any failure leaves the file untouched and reports the closest lines via `difflib.SequenceMatcher`. On success, it returns the updated snippet with 1-based line numbers and surrounding context. `tool_write()` handles full-file creation or replacement.
+    fields:
+      primary: str-replace
+      mechanisms: [ str-replace, multi-edit, whole-file ]
+      grammar: "JSON `{oldText, newText}` or `edits: [{oldText, newText}]`; unique exact substring match, atomic all-or-nothing"
+    refs:
+      - { path: src/veriloop_harness/tools.py, lines: "310-375", anchor: "def tool_edit(worktree: Path, args: Mapping[str, Any]) -> ToolResult:", note: "Atomic multi-edit implementation" }
+      - { path: src/veriloop_harness/tools.py, lines: "375-400", anchor: "def tool_write(worktree: Path, args: Mapping[str, Any]) -> ToolResult:", note: "Whole-file write implementation" }
+
+  agent_loop:
+    headline: "Headless tool loop with unlimited CLI defaults and output-cutoff recovery"
+    summary: |
+      `solve_task()` loops until the model emits a complete response with zero tool calls (subject to `pre_finish_check()`), or until an optional caller-specified step, cost, or wall-clock limit is hit. Interrupted replies (`length` or `MAX_TOKENS`) are discarded cleanly before history/tool dispatch with a transient shorter-reply retry. In headless CLI mode (`veriloop-harness exec`), `--max-steps`, `--cost-limit`, and `--task-timeout` default to `0` (unlimited). Every run can emit a Harbor `ATIF-v1.7` trajectory JSON via `--atif-out`.
+    fields:
+      max_turns: "Unlimited in CLI (`--max-steps 0`); configurable via `HarnessConfig.max_steps` (default 30 in SDK)"
+      stop_condition: "Complete assistant response with 0 tool calls accepted by `pre_finish_check()`, or optional step/cost/time limit"
+      plan_mode: false
+      headless: true
+    refs:
+      - { path: src/veriloop_harness/agent.py, lines: "135-175", anchor: "def solve_task(", note: "Main agent execution loop" }
+      - { path: src/veriloop_harness/cli.py, lines: "15-42", anchor: "def build_parser() -> argparse.ArgumentParser:", note: "Headless CLI flags with 0 = unlimited defaults" }
+      - { path: src/veriloop_harness/atif.py, lines: "16-66", anchor: "def build_atif_report(", note: "Native Harbor ATIF-v1.7 trajectory builder" }
+
+  compaction:
+    headline: "Old-output pruning, protected latest-batch checkpointing, and overflow shortening"
+    summary: |
+      `prune_observations()` runs periodically after turns 8, 12, 16, ... to shorten older (>7 turns) successful bulky read/search outputs over 1,600 chars while preserving recent turns, errors, diagnostics, and full ATIF records. `should_compact()` triggers proactively at `min(floor(0.85 * w), max(1024, w - 32768))` and reactively up to 3 times on HTTP 400/413/422 context-overflow refusals via `compact_conversation()`, protecting the latest tool batch and falling back to bounded `shorten_latest_batch()` when the latest batch itself overflows.
+    fields:
+      strategies: [ llm-summary, tool-output-pruning ]
+      trigger:
+        at: { min: [ { ratio: 0.85 }, { reserve: 32768 } ] }
+        configurable: false
+        note: "Evaluated against caller-provided `--context-window` (`COMPACTION_TRIGGER_RATIO = 0.85`, `COMPACTION_RESERVE_TOKENS = 32_768`)."
+      keep_recent: "Initial user prompt plus 4 recent turns (2 turns on overflow recovery), always protecting the latest tool batch and never splitting tool_call/tool pairs"
+      overflow_retry: "Detects context-overflow HTTP 400/413/422 refusals, compacts older turns, and falls back once to `shorten_latest_batch()` within `max_overflow_retries` (default 3)"
+      summary_format: "`<CONTEXT_SUMMARY>...</CONTEXT_SUMMARY>` structured 5-point continuation checkpoint (goal, root cause, edits, test results, next steps)"
+    refs:
+      - { path: src/veriloop_harness/compaction.py, lines: "16-40", anchor: "COMPACTION_TRIGGER_RATIO = 0.85", note: "Trigger constants and formula" }
+      - { path: src/veriloop_harness/compaction.py, lines: "70-106", anchor: "def shorten_latest_batch(", note: "Bounded single-shot shortening when latest tool batch alone overflows" }
+      - { path: src/veriloop_harness/compaction.py, lines: "107-165", anchor: "def compact_conversation(", note: "Same-model checkpoint summary and fallback" }
+      - { path: src/veriloop_harness/compaction.py, lines: "188-215", anchor: "def prune_observations(", note: "Periodic pruning of older bulky successful tool outputs" }
+      - { path: src/veriloop_harness/agent.py, lines: "245-275", anchor: "if resp.is_context_overflow", note: "Reactive overflow recovery loop" }
+
+  subagents:
+    headline: "Single-agent test-time runtime (no in-loop subagent spawning)"
+    summary: |
+      At inference time `veriloop-harness` is strictly a single-model, single-agent runtime with no built-in subagent spawning tool. Multi-agent cross-family development and evolution are performed offline by `persona-org` (`porg`), never at test time.
+    fields:
+      support: none
+      teams: false
+    refs:
+      - { path: src/veriloop_harness/tools.py, lines: "44-133", anchor: "TOOL_SCHEMAS: tuple[dict[str, Any], ...] =", note: "Only 4 single-agent tools registered" }
+
+  permissions:
+    headline: "Headless auto-execution with scrubbed env and optional Bubblewrap (`--bwrap`) network isolation"
+    summary: |
+      Every shell command executes in a minimal scrubbed environment (`scrubbed_env()`) that strips all `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASS*`, `*AUTH*`, and `*CREDENTIAL*` variables. When `--bwrap` is enabled (SDK default `True`; CLI opt-in so container runtimes like Harbor act as the outer boundary), `bash` wraps commands in `bwrap --unshare-net --ro-bind / / --bind <worktree> <worktree>` for network isolation and read-only host mounts.
+    fields:
+      approval_modes: [ headless-auto ]
+      rule_engine: "Environment credential scrubbing (`_SENSITIVE_ENV_SUBSTRINGS`)"
+      os_sandbox: [ bwrap ]
+      llm_classifier: false
+    refs:
+      - { path: src/veriloop_harness/sandbox.py, lines: "14-68", anchor: "_SENSITIVE_ENV_SUBSTRINGS =", note: "Credential-scrubbing environment builder" }
+      - { path: src/veriloop_harness/tools.py, lines: "425-445", anchor: '"--unshare-net",', note: "Bubblewrap network and filesystem isolation" }
+
+  instructions_memory:
+    headline: "Stateless per-task execution driven solely by system prompt and task stdin"
+    summary: |
+      `veriloop-harness` reads the task prompt from stdin or `--task-file` and does not auto-load persistent cross-session memory files, ensuring clean, reproducible benchmark trials with zero state leakage between runs.
+    fields:
+      files: []
+      auto_memory: "None (stateless per-task sessions)"
+    refs:
+      - { path: src/veriloop_harness/cli.py, lines: "48-55", anchor: "Path(args.task_file).read_text", note: "Task input from stdin or --task-file" }
+
+  extensibility:
+    headline: "Pure-Python modular strategy hooks (`strategy.py`); no MCP or plugin loader in v0.3.0"
+    summary: |
+      Extensibility is achieved cleanly at the Python module level (`strategy.py` hooks `build_system_prompt`, `pre_finish_check`, `step_nudge`) designed for direct code-level evolution and unit testing. No MCP client, external skill loader, or lifecycle shell hooks are bundled in v0.3.0.
+    fields:
+      mcp: none
+      skills: false
+      plugins: "None (Python SDK module hooks in strategy.py)"
+      hooks: "None"
+    refs:
+      - { path: src/veriloop_harness/strategy.py, lines: "50-100", anchor: "def pre_finish_check(", note: "Evolvable strategy and nudge hooks" }
+
+  providers:
+    headline: "Zero-dependency stdlib clients for OpenAI Chat Completions and native Google Gemini REST"
+    summary: |
+      `llm.py` implements two pure-stdlib `urllib.request` clients: `OpenAIChatClient` (targeting any OpenAI-compatible `/chat/completions` endpoint with `reasoning_effort`, `max_completion_tokens`, `reasoning_content` pass-through, ephemeral multimodal `image_url` refusal fallback, and no forced temperature) and `GeminiClient` (targeting native Google Gemini `generateContent` with `functionDeclarations` and `thoughtSignature` preservation).
+    fields:
+      abstraction: "Direct Python stdlib `urllib.request` clients (`OpenAIChatClient` and `GeminiClient`)"
+      provider_count: "2 wire protocols (any OpenAI-compatible router/server + native Google Gemini)"
+      primary_models: [ "OpenAI-compatible open models (DeepSeek, GLM, Qwen, Mistral)", "Google Gemini 3 Flash / Flash-Lite" ]
+    refs:
+      - { path: src/veriloop_harness/llm.py, lines: "174-260", anchor: "class OpenAIChatClient:", note: "OpenAI Chat Completions client with reasoning_content pass-through" }
+      - { path: src/veriloop_harness/llm.py, lines: "364-445", anchor: "class GeminiClient:", note: "Native Google Gemini Function Calling client" }

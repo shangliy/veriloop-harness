@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "id": "veriloop-harness",
+  "display": "VeriLoop Harness",
+  "vendor": "VeriLoop",
+  "homepage": "https://github.com/shangliy/veriloop-harness",
+  "license": "Apache-2.0",
+  "logo": "logo.svg",
+  "version": "0.3.0",
+  "install": {
+    "release": {
+      "url": "https://github.com/shangliy/veriloop-harness/releases/download/v<version>/veriloop-harness-v<version>.tar.gz",
+      "sha256": "d2dd86cedca8d8bffd689b1923fc7858a2303751f2bb61531ca0449d8c3250b4"
+    },
+    "system_packages": [
+      "bash",
+      "curl",
+      "coreutils",
+      "tar"
+    ],
+    "setup": [
+      "curl -fsSL --retry 2 --connect-timeout 20 --max-time 600 -o /tmp/hlb-vlh-python.tar.gz https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz && echo '482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad  /tmp/hlb-vlh-python.tar.gz' | sha256sum -c - && mkdir -p /tmp/hlb-vlh-python && tar -xzf /tmp/hlb-vlh-python.tar.gz -C /tmp/hlb-vlh-python --strip-components=1 && rm /tmp/hlb-vlh-python.tar.gz"
+    ]
+  },
+  "version_command": "PYTHONPATH=<install>/src /tmp/hlb-vlh-python/bin/python3 -s -m veriloop_harness.cli --version",
+  "wire_api": "openai-chat",
+  "key_env": "HLB_VERILOOP_API_KEY",
+  "run": "PYTHONPATH=<install>/src /tmp/hlb-vlh-python/bin/python3 -s -m veriloop_harness.cli exec --workspace \"$PWD\" --protocol openai --base-url <base_url> --model \"<model>\" --api-key-env <key_env> --effort <effort> --context-window <context_window> --max-output-tokens <max_output_tokens> --input-modalities <input_modalities> --atif-out <logs>/trajectory.json < <task_file> > <logs>/stdout.txt 2> <logs>/stderr.txt",
+  "trajectory": "atif",
+  "env": {
+    "VERILOOP_OUTPUT_DIR": "/tmp/veriloop-output"
+  },
+  "board": {
+    "command": "veriloop-harness exec --workspace \"$PWD\" --protocol openai --base-url <base_url> --model <model> --effort <effort> --context-window <context_window> --max-output-tokens <max_output_tokens> --atif-out <logs>/trajectory.json < <task_file>",
+    "wire_api": "Speaks OpenAI Chat Completions directly with zero third-party runtime dependencies, preserving reasoning_content across tool turns.",
+    "deviations": "Runs headlessly without --bwrap inside the Harbor task container (the container is the OS boundary). No step, token, or cost caps are enforced. Native ATIF-v1.7 trajectory is written directly by the harness."
+  },
+  "settings": {
+    "context_window": {
+      "given": true,
+      "path": [
+        "run",
+        "--context-window"
+      ],
+      "assumes": "The route context window in tokens; triggers compaction at min(0.85 * w, w - 32768)."
+    },
+    "output_limit": {
+      "given": true,
+      "path": [
+        "run",
+        "--max-output-tokens"
+      ],
+      "sends": "Sends max_completion_tokens unchanged as provided by the route."
+    },
+    "input_modalities": {
+      "given": true,
+      "path": [
+        "run",
+        "--input-modalities"
+      ],
+      "assumes": "Delivers bounded PNG/baseline-JPEG images (<=1 MiB, up to 2/batch, ephemeral single-request attachment) when image modality is enabled, with automatic text-only retry and downgrade on provider refusal; omits pixels with a text notice on text-only routes."
+    },
+    "compaction": {
+      "trigger": "min(floor(0.85 * context_window), context_window - 32768) or on provider context-overflow refusal.",
+      "method": "Same-model continuation checkpoint (<CONTEXT_SUMMARY>) preserving the initial task and latest tool batch, plus bounded latest-batch overflow shortening (`shorten_latest_batch`) and `length`/`MAX_TOKENS` output-cutoff recovery."
+    },
+    "effort": {
+      "path": [
+        "run",
+        "--effort"
+      ],
+      "sends": "Passes reasoning_effort unchanged on every Chat Completions request."
+    },
+    "sampling": {
+      "sends": "No sampling overrides (temperature omitted by default)."
+    },
+    "tools": {
+      "default": "4 canonical tools: bash, read, edit, write (with cross-harness argument aliasing and parallel tool execution)."
+    },
+    "instructions": {
+      "files": "Shipped system prompt + task prompt on stdin. Zero benchmark-specific instructions."
+    },
+    "permissions": {
+      "mode": "Headless auto-execution inside the disposable task container (optional --bwrap for local isolation)."
+    },
+    "loop": {
+      "limits": "Unlimited turns and cost by default (--max-steps 0 --cost-limit 0)."
+    }
+  }
+}
