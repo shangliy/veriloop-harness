@@ -187,11 +187,9 @@ def _lookup(call: Mapping[str, Any], body: str) -> bool:
     return bool(re.match(r"^\s*(?:cat|head|tail|grep|git grep)\s", command))
 
 
-def prune_observations(messages: list[dict[str, Any]], completed: int) -> tuple[list[dict[str, Any]], int, int]:
-    """Shorten only matched historical lookups. Count newer assistant groups, ignoring reminders."""
-    if completed < 8 or completed % 4:
-        return messages, 0, 0
-    changes = {}
+def _plan_prune(messages: list[dict[str, Any]]) -> tuple[dict[int, dict[str, Any]], int, int]:
+    """Identify matched historical lookups eligible for pruning without applying changes."""
+    changes: dict[int, dict[str, Any]] = {}
     saved = newer = 0
     for i in range(len(messages) - 1, -1, -1):
         turn = messages[i]
@@ -219,5 +217,58 @@ def prune_observations(messages: list[dict[str, Any]], completed: int) -> tuple[
             changes[j] = dict(obs, content=brief)
             saved += len(body) - len(brief)
     if not changes:
+        return {}, 0, 0
+    first_edit = min(changes)
+    tail_chars = 0
+    for m in messages[first_edit:]:
+        tail_chars += len(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            tail_chars += len(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return changes, saved, tail_chars
+
+
+def inspect_prune_probe(
+    messages: list[dict[str, Any]],
+    completed: int,
+    *,
+    max_steps: int = 0,
+) -> dict[str, int] | None:
+    """Return pre-decision prune telemetry if prunable lookups exist at this step."""
+    if completed < 1:
+        return None
+    changes, saved, tail_chars = _plan_prune(messages)
+    if not changes:
+        return None
+    turns_left = max(0, max_steps - completed) if max_steps > 0 else 0
+    return {
+        "step": completed,
+        "tokens_removed": saved // 4,
+        "turns_left": turns_left,
+        "tokens_after_first_edit": tail_chars // 4,
+    }
+
+
+def prune_observations(
+    messages: list[dict[str, Any]],
+    completed: int,
+    *,
+    policy: str = "every_8",
+    max_steps: int = 0,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Shorten only matched historical lookups according to reviewed `policy`."""
+    if policy not in ("every_8", "off", "breakeven"):
+        raise ValueError(f"Unsupported prune_policy: {policy!r}")
+    if policy == "off" or completed < 1:
         return messages, 0, 0
+    if policy == "every_8" and (completed < 8 or completed % 8):
+        return messages, 0, 0
+    changes, saved, tail_chars = _plan_prune(messages)
+    if not changes:
+        return messages, 0, 0
+    if policy == "breakeven":
+        turns_left = max(0, max_steps - completed) if max_steps > 0 else 0
+        tokens_removed = saved // 4
+        tokens_after = tail_chars // 4
+        if not (tokens_removed * turns_left > 3 * tokens_after):
+            return messages, 0, 0
     return [changes.get(i, m) for i, m in enumerate(messages)], len(changes), saved

@@ -24,11 +24,11 @@ import signal
 import subprocess
 import tempfile
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 import uuid
 
 from .images import Image, read_image
-from .sandbox import scrubbed_env
+from .sandbox import build_bwrap_argv, is_path_masked, scrubbed_env
 
 DEFAULT_BASH_TIMEOUT_SEC = 120
 MAX_BASH_TIMEOUT_SEC = 3600
@@ -147,6 +147,7 @@ class ToolResult:
     elapsed_sec: float = 0.0
     returncode: int | None = None
     timed_out: bool = False
+    raw_chars: int = 0
     image: Image | None = field(default=None, repr=False, compare=False)
 
 
@@ -194,6 +195,11 @@ def _resolve_workspace_path(worktree: Path, raw_path: str) -> Path:
     if not p.is_absolute():
         p = Path(worktree).resolve() / p
     return p.resolve()
+
+
+def _is_within_worktree(worktree: Path, resolved: Path) -> bool:
+    wt = Path(worktree).resolve()
+    return resolved == wt or resolved.is_relative_to(wt)
 
 
 def _normalize_aliases(raw: Mapping[str, Any], canonical: str, aliases: tuple[str, ...]) -> Any:
@@ -244,12 +250,27 @@ def _line_number(value: Any, default: int) -> int:
     return max(1, value)
 
 
-def tool_read(worktree: Path, args: Mapping[str, Any], *, allow_images: bool = False, image_slot: bool = True) -> ToolResult:
+def tool_read(
+    worktree: Path,
+    args: Mapping[str, Any],
+    *,
+    allow_images: bool = False,
+    image_slot: bool = True,
+    mask_paths: Sequence[Path | str] | None = None,
+    confine_to_worktree: bool = True,
+) -> ToolResult:
     t0 = time.monotonic()
     raw_path = _normalize_aliases(args, "path", _PATH_ALIASES)
     if not raw_path or not isinstance(raw_path, str):
         return ToolResult("read", 'read: missing required argument "path". Takes: path (string, required), offset (int, optional), limit (int, optional).', is_error=True)
+    if "\x00" in raw_path:
+        return ToolResult("read", "read: invalid path (null byte).", is_error=True)
     path = Path(raw_path.strip())
+    p_check = _resolve_workspace_path(worktree, raw_path)
+    if is_path_masked(p_check, mask_paths=mask_paths):
+        return ToolResult("read", f"read: permission denied (masked path): {raw_path}", is_error=True)
+    if confine_to_worktree and not _is_within_worktree(worktree, p_check):
+        return ToolResult("read", f"read: permission denied (path escapes workspace): {raw_path}", is_error=True)
     if allow_images and path.suffix.lower() in _IMAGE_EXTS:
         if not image_slot:
             return ToolResult("read", "Image batch full. Read this image next turn.", is_error=True)
@@ -309,12 +330,24 @@ def tool_read(worktree: Path, args: Mapping[str, Any], *, allow_images: bool = F
     return ToolResult("read", header + "\n" + "\n".join(selected) + footer, elapsed_sec=round(time.monotonic() - t0, 3))
 
 
-def tool_edit(worktree: Path, args: Mapping[str, Any]) -> ToolResult:
+def tool_edit(
+    worktree: Path,
+    args: Mapping[str, Any],
+    *,
+    mask_paths: Sequence[Path | str] | None = None,
+    confine_to_worktree: bool = True,
+) -> ToolResult:
     t0 = time.monotonic()
     raw_path = _normalize_aliases(args, "path", _PATH_ALIASES)
     if not raw_path or not isinstance(raw_path, str):
         return ToolResult("edit", 'edit: missing required argument "path". Takes: path (string, required), oldText/newText or edits=[{oldText, newText}].', is_error=True)
+    if "\x00" in raw_path:
+        return ToolResult("edit", "edit: invalid path (null byte).", is_error=True)
     p = _resolve_workspace_path(worktree, raw_path)
+    if is_path_masked(p, mask_paths=mask_paths):
+        return ToolResult("edit", f"edit: permission denied (masked path): {raw_path}", is_error=True)
+    if confine_to_worktree and not _is_within_worktree(worktree, p):
+        return ToolResult("edit", f"edit: permission denied (path escapes workspace): {raw_path}", is_error=True)
     if not p.is_file():
         return ToolResult("edit", f"edit: file not found: {raw_path}", is_error=True)
 
@@ -374,15 +407,27 @@ def tool_edit(worktree: Path, args: Mapping[str, Any]) -> ToolResult:
     )
 
 
-def tool_write(worktree: Path, args: Mapping[str, Any]) -> ToolResult:
+def tool_write(
+    worktree: Path,
+    args: Mapping[str, Any],
+    *,
+    mask_paths: Sequence[Path | str] | None = None,
+    confine_to_worktree: bool = True,
+) -> ToolResult:
     t0 = time.monotonic()
     raw_path = _normalize_aliases(args, "path", _PATH_ALIASES)
     content = _normalize_aliases(args, "content", _CONTENT_ALIASES)
     if not raw_path or not isinstance(raw_path, str):
         return ToolResult("write", 'write: missing required argument "path". Takes: path (string, required), content (string, required).', is_error=True)
+    if "\x00" in raw_path:
+        return ToolResult("write", "write: invalid path (null byte).", is_error=True)
     if content is None:
         return ToolResult("write", 'write: missing required argument "content". Takes: path (string, required), content (string, required).', is_error=True)
     p = _resolve_workspace_path(worktree, raw_path)
+    if is_path_masked(p, mask_paths=mask_paths):
+        return ToolResult("write", f"write: permission denied (masked path): {raw_path}", is_error=True)
+    if confine_to_worktree and not _is_within_worktree(worktree, p):
+        return ToolResult("write", f"write: permission denied (path escapes workspace): {raw_path}", is_error=True)
     p.parent.mkdir(parents=True, exist_ok=True)
     text = str(content)
     p.write_text(text, encoding="utf-8")
@@ -402,6 +447,7 @@ def tool_bash(
     default_timeout_sec: int = DEFAULT_BASH_TIMEOUT_SEC,
     max_output_chars: int = MAX_OUTPUT_CHARS,
     use_bwrap: bool = True,
+    mask_paths: Sequence[Path | str] | None = None,
 ) -> ToolResult:
     command = _normalize_aliases(args, "command", _CMD_ALIASES)
     if not command or not isinstance(command, str):
@@ -424,19 +470,16 @@ def tool_bash(
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     out_file = OUTPUT_DIR / f"cmd_{uuid.uuid4().hex[:12]}.log"
 
-    if use_bwrap and shutil.which("bwrap"):
-        cmd_argv = [
-            "bwrap",
-            "--unshare-net",
-            "--die-with-parent",
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-            "--bind", str(wt), str(wt),
-            "--chdir", str(wt),
-            "/bin/bash", "-c", command,
-        ]
+    if use_bwrap:
+        if not shutil.which("bwrap"):
+            return ToolResult(
+                "bash",
+                "bash: bwrap sandbox requested (use_bwrap=True) but 'bwrap' binary was not found; "
+                "refusing unsandboxed execution (pass use_bwrap=False explicitly to disable).",
+                is_error=True,
+                returncode=126,
+            )
+        cmd_argv = build_bwrap_argv(wt, command, mask_paths=mask_paths)
     else:
         cmd_argv = ["/bin/bash", "-c", command]
 
@@ -486,6 +529,7 @@ def tool_bash(
             + tail_b.decode("utf-8", errors="replace")
         )
 
+    raw_chars = len(collapse_carriage_returns(raw_text))
     keep_file = size > max_output_chars
     shaped = shape_output(raw_text, limit=max_output_chars, full_path=out_file if keep_file else None)
     if not keep_file:
@@ -500,6 +544,7 @@ def tool_bash(
         elapsed_sec=elapsed,
         returncode=rc,
         timed_out=timed_out,
+        raw_chars=raw_chars,
     )
 
 
@@ -514,6 +559,8 @@ def execute_tool(
     use_bwrap: bool = True,
     allow_images: bool = False,
     image_slot: bool = True,
+    mask_paths: Sequence[Path | str] | None = None,
+    confine_to_worktree: bool = True,
 ) -> ToolResult:
     if "_parse_error" in args:
         return ToolResult(name, f"{name}: {args['_parse_error']}", is_error=True)
@@ -526,11 +573,19 @@ def execute_tool(
             default_timeout_sec=cmd_timeout_sec,
             max_output_chars=max_output_chars,
             use_bwrap=use_bwrap,
+            mask_paths=mask_paths,
         )
     if key in ("read", "read_file", "view_file"):
-        return tool_read(worktree, args, allow_images=allow_images, image_slot=image_slot)
+        return tool_read(
+            worktree,
+            args,
+            allow_images=allow_images,
+            image_slot=image_slot,
+            mask_paths=mask_paths,
+            confine_to_worktree=confine_to_worktree,
+        )
     if key in ("edit", "edit_file", "str_replace"):
-        return tool_edit(worktree, args)
+        return tool_edit(worktree, args, mask_paths=mask_paths, confine_to_worktree=confine_to_worktree)
     if key in ("write", "write_file", "create_file"):
-        return tool_write(worktree, args)
+        return tool_write(worktree, args, mask_paths=mask_paths, confine_to_worktree=confine_to_worktree)
     return ToolResult(name, f"Unknown tool {name!r}. Available tools: bash, read, edit, write.", is_error=True)

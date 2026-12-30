@@ -293,11 +293,19 @@ def test_history_preserves_evidence_and_siblings():
     out, count, saved = prune_observations(messages, 8)
     assert count == 1 and saved == len(shell) - len(out[2]["content"])
     assert messages[2]["content"] == shell and out[3:] == messages[3:]
-    assert prune_observations(out, 12)[0] is out
+    for step in (12, 20, 28):
+        unchanged, count, saved = prune_observations(messages, step)
+        assert unchanged is messages and (count, saved) == (0, 0)
+    for step in (8, 16):
+        unchanged, count, saved = prune_observations(out, step)
+        assert unchanged is out and (count, saved) == (0, 0)
     messages[3]["tool_call_id"] = "wrong"
     assert prune_observations(messages, 8)[0] is messages
     messages[3]["tool_call_id"] = "1"
     assert prune_observations(messages[:-2], 8)[1] == 0
+    for size, expected in [(1600, 0), (1601, 1)]:
+        messages[2]["content"] = shell[:size]
+        assert prune_observations(messages, 16)[1] == expected
 
 
 class _Script:
@@ -321,28 +329,73 @@ def test_pruning_schedule_and_original_trace(tmp_path):
     path = tmp_path / "source"
     path.write_text("except ValueError:\n" * 300)
     call = ToolCall("same", "read", {"path": "source"})
-    script = _Script([_turn(call)] * 12 + [LLMResponse("done", LLMUsage(), 0)])
+    script = _Script([_turn(call)] * 32 + [LLMResponse("done", LLMUsage(), 0)])
     trace = tmp_path / "trace"
     result = solve_task(task_id="pages", problem_statement="inspect", llm=script,
                         worktree=tmp_path, config=HarnessConfig(max_steps=0), atif_out=trace)
     original = script.history[7][2]["content"]
     assert len(original) > 1600
-    for n, expected in [(7, 0), (8, 1), (11, 1), (12, 5)]:
-        history = script.history[n]
+    assert result.exit_reason == "completed" and result.steps == 33
+    events = {8: 1, 16: 8, 24: 8, 32: 8}
+    assert [(t["step"], t["pruning"]["count"]) for t in result.trajectory
+            if "pruning" in t] == list(events.items())
+    expected = 0
+    for n, history in enumerate(script.history[1:], 1):
+        previous = script.history[n - 1]
+        assert (history[:len(previous)] != previous) == (n in events)
+        expected += events.get(n, 0)
         assert history[1]["raw_model_parts"][0]["thoughtSignature"] == "sig"
         assert history[1]["reasoning_content"] == "reason"
         rows = [m["content"] for m in history if m["role"] == "tool"]
         assert all("offset=251" in row for row in rows)
-        assert sum(row != original for row in rows) == expected
-        assert rows[-1] == original
-    assert script.history[8][2] is script.history[12][2]
+        assert len(rows) == n
+        assert all("Older lookup" in row for row in rows[:expected])
+        assert rows[expected:] == [original] * (n - expected)
+    assert script.history[8][2] is script.history[32][2]
     report = json.loads(trace.read_text())
-    assert report["extra"]["pruned_count"] == 5
+    assert report["extra"]["pruned_count"] == 25
+    assert report["extra"]["removed_chars"] == 25 * (len(original) - len(rows[0]))
     assert report["extra"]["removed_chars"] == sum(t.get("pruning", {}).get("removed_chars", 0)
                                                    for t in result.trajectory) > 0
-    assert all(s["observation"]["results"][0]["content"] == original
-               for s in report["steps"] if "observation" in s)
+    assert [s["observation"]["results"][0]["content"] for s in report["steps"]
+            if "observation" in s] == [original] * 32
     assert len([s for s in report["steps"] if s["source"] == "user"]) == 2
+
+
+def test_bounded_pruning_stops_before_next_request(tmp_path):
+    (tmp_path / "source").write_text("x" * 2000)
+    turns = [_turn(ToolCall(str(i), "read", {"path": "source"})) for i in range(30)]
+    for cap, expected in [(8, []), (30, [8, 16, 24])]:
+        script = _Script(turns)
+        result = solve_task(task_id="bounded", problem_statement="inspect", llm=script,
+                            worktree=tmp_path, config=HarnessConfig(max_steps=cap))
+        assert result.exit_reason == "max_steps_reached" and len(script.history) == cap
+        assert [t["step"] for t in result.trajectory if "pruning" in t] == expected
+        assert [n for n, (old, new) in enumerate(zip(script.history, script.history[1:]), 1)
+                if new[:len(old)] != old] == expected
+
+
+def test_deferred_read_and_window_pressure(tmp_path):
+    (tmp_path / "source").write_text("x" * 2000)
+    short = _turn(ToolCall("a", "read", {"path": "missing"}))
+    long = _turn(ToolCall("b", "read", {"path": "source"}))
+    done = LLMResponse("done", LLMUsage(), 0)
+    turns = [short, long] + [short] * 14
+    script = _Script(turns + [done])
+    result = solve_task(task_id="sparse", problem_statement="inspect", llm=script, worktree=tmp_path)
+    assert [t["step"] for t in result.trajectory if "pruning" in t] == [16]
+    assert script.history[15][4]["content"] == script.history[2][4]["content"]
+    assert "Older lookup" in script.history[16][4]["content"]
+
+    pressure = LLMResponse("", LLMUsage(input_tokens=250000), 0, tool_calls=long.tool_calls)
+    script = _Script(turns[:11] + [pressure, LLMResponse("checkpoint", LLMUsage(input_tokens=17), 0.01), done])
+    result = solve_task(task_id="pressure", problem_statement="inspect", llm=script, worktree=tmp_path)
+    assert result.exit_reason == "completed" and result.compactions == 1
+    assert [t["step"] for t in result.trajectory if "compaction" in t] == [12]
+    assert not any("pruning" in t for t in result.trajectory)
+    assert result.input_tokens == 250017 and result.cost_usd == 0.01
+    assert "checkpoint" in script.history[-1][1]["content"]
+    assert script.history[-1][-1]["content"] == script.history[2][4]["content"]
 
 
 def test_repair_guidance_order_and_countdown(tmp_path):
@@ -386,6 +439,29 @@ def test_summary_usage_and_budget(tmp_path):
         assert result.cached_tokens == 10 and result.cost_usd == 0.01
 
 
+_REVIEW_HINT = (
+    "Which requirements did these checks cover? Inspect or test any gaps, "
+    "fix remaining issues, then summarize the results and any blocked checks."
+)
+
+
+def test_completion_review_is_advisory(tmp_path):
+    from veriloop_harness.strategy import build_system_prompt, step_nudge
+
+    prompt = build_system_prompt()
+    assert "Compare each requirement with the final result and available checks" in prompt
+    assert "finish immediately" not in prompt
+    for cap, step in [(0, 3), (30, 28), (30, 30)]:
+        hint = step_nudge(step=step, max_steps=cap, edited=True, passed=True, repeated=True)
+        assert hint == ("" if step == cap else _REVIEW_HINT)
+
+    for cap in (0, 1):
+        result = solve_task(task_id="review", problem_statement="report", worktree=tmp_path,
+                            llm=_Script([LLMResponse("done", LLMUsage(), 0)]),
+                            config=HarnessConfig(max_steps=cap, use_bwrap=False))
+        assert result.exit_reason == "completed" and result.steps == 1
+
+
 def test_passing_summary_advice_is_conditional_and_once(tmp_path):
     from veriloop_harness.strategy import passing_summary
 
@@ -397,13 +473,16 @@ def test_passing_summary_advice_is_conditional_and_once(tmp_path):
     check = ToolCall("c", "bash", {"command": "echo '1 passed in 0.1s'"})
     edit = ToolCall("e", "edit", {"path": "a", "oldText": "x", "newText": "y"})
     fail = ToolCall("f", "bash", {"command": "false"})
-    script = _Script([_turn(check), _turn(edit, fail, check), _turn(check),
+    write = ToolCall("w", "write", {"path": "other", "content": "z"})
+    read = ToolCall("r", "read", {"path": "a"})
+    script = _Script([_turn(write, check), _turn(edit, fail, check), _turn(check, read), _turn(check),
                       _turn(check), LLMResponse("done", LLMUsage(), 0)])
     result = solve_task(task_id="test", problem_statement="fix", llm=script, worktree=tmp_path,
                         config=HarnessConfig(max_steps=0, use_bwrap=False))
-    hints = [m for m in script.history[-1] if "finish now" in m.get("content", "")]
-    assert len(hints) == 1 and script.history[3][-1] == hints[0]
-    assert result.steps == 5 and result.exit_reason == "completed"
+    hint = {"role": "user", "content": _REVIEW_HINT}
+    assert [history.count(hint) for history in script.history] == [0, 0, 0, 0, 1, 1]
+    assert script.history[4][-1] == hint
+    assert result.steps == 6 and result.exit_reason == "completed"
 
 
 def _chunk(kind, body):
@@ -1225,3 +1304,118 @@ def test_trim_state_across_image_omission_and_cutoff(tmp_path):
                         config=HarnessConfig(max_steps=0, max_overflow_retries=3))
     assert result.exit_reason == "completed" and result.steps == 3 and result.compactions == 1
     assert sum("overflow_trim_chars" in e for e in result.trajectory) == 2
+
+
+def test_headless_lookup_prefix(tmp_path, monkeypatch):
+    from veriloop_harness.cli import main
+
+    task, trace = tmp_path / "task", tmp_path / "trace"
+    task.write_text("inspect")
+    (tmp_path / "long").write_text("except ValueError:\n" * 300)
+    (tmp_path / "short").write_text("pass\n")
+    monkeypatch.setenv("LOCAL_TEST_KEY", "dummy")
+    for long_steps, events in [
+        (range(1, 30), {8: [1], 16: list(range(2, 10)), 24: list(range(10, 18))}),
+        ({2}, {16: [2]}),
+        (set(), {}),
+    ]:
+        with _wire_endpoint() as (url, requests, replies):
+            calls = []
+            for i in range(1, 30):
+                path = "long" if i in long_steps else "short"
+                call = {"id": str(i), "type": "function", "function": {
+                    "name": "read", "arguments": json.dumps({"path": path}, indent=2)}}
+                calls.append(call)
+                replies.append((200, {"reasoning_content": "inspect", "tool_calls": [call]}))
+            replies.append((200, {"content": "done"}))
+            assert main(["exec", "--task-file", str(task), "--workspace", str(tmp_path),
+                         "--model", "mock", "--base-url", url, "--api-key-env", "LOCAL_TEST_KEY",
+                         "--atif-out", str(trace), "--max-steps", "30"]) == 0
+            assert len(requests) == 30 and not replies
+
+        originals = []
+        saved = 0
+        for n, (before, after) in enumerate(zip(requests, requests[1:]), 1):
+            assert before["tools"] == after["tools"]
+            old, new = before["messages"], after["messages"]
+            changed = []
+            for a, b in zip(old, new):
+                if a == b:
+                    continue
+                assert a["role"] == "tool" and b == dict(a, content=b["content"])
+                full, brief = a["content"], b["content"]
+                assert len(full) > 1600 and len(brief) < len(full)
+                assert brief.startswith(full[:240]) and brief.endswith(full[-160:])
+                assert "Older lookup" in brief and "offset=251" in brief
+                changed.append(int(a["tool_call_id"]))
+                saved += len(full) - len(brief)
+            assert changed == events.get(n, [])
+            assistant, result, *feedback = new[len(old):]
+            assert assistant["tool_calls"] == [calls[n - 1]] and assistant["reasoning_content"] == "inspect"
+            assert result["role"] == "tool" and result["tool_call_id"] == str(n)
+            assert all(m["role"] == "user" for m in feedback)
+            assert (len(result["content"]) > 1600) == (n in long_steps)
+            originals.append((str(n), result["content"]))
+
+        report = json.loads(trace.read_text())
+        assert report["extra"]["exit_reason"] == "completed" and report["extra"]["compactions"] == 0
+        assert report["extra"]["pruned_count"] == sum(map(len, events.values()))
+        assert report["extra"]["removed_chars"] == saved
+        assert report["final_metrics"]["total_prompt_tokens"] == 300
+        assert report["final_metrics"]["total_completion_tokens"] == 60
+        assert [(r["source_call_id"], r["content"]) for s in report["steps"]
+                for r in s.get("observation", {}).get("results", [])] == originals
+
+
+def test_headless_completion_review(tmp_path, monkeypatch):
+    from veriloop_harness.cli import main
+
+    task, trace = tmp_path / "task", tmp_path / "trace"
+    task.write_text("Change x to y")
+    (tmp_path / "a").write_text("x")
+    (tmp_path / "check.py").write_text(
+        "import unittest, pathlib\n"
+        "class Check(unittest.TestCase):\n"
+        "    def test_value(self):\n"
+        "        self.assertEqual(pathlib.Path('a').read_text(), 'y')\n"
+    )
+    monkeypatch.setenv("LOCAL_TEST_KEY", "dummy")
+
+    def call(cid, name, **args):
+        return {"id": cid, "type": "function", "function": {
+            "name": name, "arguments": json.dumps(args)}}
+
+    edit = call("e", "edit", path="a", oldText="x", newText="y")
+    check = "python3 -m unittest check"
+    with _wire_endpoint() as (url, requests, replies):
+        replies.extend([
+            (200, {"tool_calls": [edit, call("a", "bash", command=check)]}),
+            (200, {"tool_calls": [call("b", "bash", command=check)]}),
+            (200, {"content": "done"}),
+        ])
+        assert main(["exec", "--task-file", str(task), "--workspace", str(tmp_path),
+                     "--model", "mock", "--base-url", url, "--api-key-env", "LOCAL_TEST_KEY",
+                     "--atif-out", str(trace), "--max-steps", "0"]) == 0
+        assert len(requests) == 3 and not replies
+
+    assert all("temperature" not in r for r in requests)
+    first, second, last = [r["messages"] for r in requests]
+    assert first[0]["role"] == "system"
+    assert "Compare each requirement" in first[0]["content"]
+    assert second[:len(first)] == first and last[:len(second)] == second
+    assert [m["role"] for m in second[len(first):]] == ["assistant", "tool", "tool", "user"]
+    assert [m["tool_call_id"] for m in second[-3:-1]] == ["e", "a"]
+    assert second[-1]["content"] == _REVIEW_HINT
+    assert [m["role"] for m in last[len(second):]] == ["assistant", "tool"]
+    assert last[-1]["tool_call_id"] == "b"
+    assert all("Ran 1 test" in m["content"] and "OK" in m["content"] for m in (second[-2], last[-1]))
+
+    report = json.loads(trace.read_text())
+    steps = report["steps"]
+    assert [s["source"] for s in steps] == ["user", "agent", "user", "agent", "agent"]
+    assert steps[2]["message"] == _REVIEW_HINT
+    assert [r["source_call_id"] for s in steps
+            for r in s.get("observation", {}).get("results", [])] == ["e", "a", "b"]
+    assert report["final_metrics"]["total_prompt_tokens"] == 30
+    assert report["final_metrics"]["total_completion_tokens"] == 6
+    assert report["extra"]["exit_reason"] == "completed"

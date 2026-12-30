@@ -9,9 +9,72 @@ import shutil
 import signal
 import subprocess
 import time
-from typing import Any
+from typing import Any, Sequence
 
 _SENSITIVE_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CREDENTIAL", "COOKIE")
+
+
+def parse_masked_paths(mask_paths: Sequence[Path | str] | None = None) -> tuple[Path, ...]:
+    """Return normalized absolute host paths to mask from agent tools and `bwrap` shells."""
+    raw_items: list[str] = []
+    if mask_paths:
+        raw_items.extend(str(p) for p in mask_paths if str(p).strip())
+    env_raw = os.environ.get("VERILOOP_SANDBOX_MASK_PATHS", "")
+    if env_raw:
+        raw_items.extend(part for part in env_raw.split(os.pathsep) if part.strip())
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for item in raw_items:
+        p = Path(os.path.abspath(os.path.expanduser(item.strip())))
+        for cand in (p, p.resolve()):
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return tuple(out)
+
+
+def is_path_masked(target: Path | str, mask_paths: Sequence[Path | str] | None = None) -> bool:
+    """Return True if `target` (raw or symlink-resolved) lies at or inside any masked host path."""
+    masked = parse_masked_paths(mask_paths)
+    if not masked:
+        return False
+    raw_t = Path(os.path.abspath(str(target)))
+    res_t = raw_t.resolve()
+    for mp in masked:
+        if raw_t == mp or raw_t.is_relative_to(mp) or res_t == mp or res_t.is_relative_to(mp):
+            return True
+    return False
+
+
+def build_bwrap_argv(
+    worktree: Path,
+    command: str,
+    *,
+    mask_paths: Sequence[Path | str] | None = None,
+) -> list[str]:
+    """Build the single-source-of-truth `bwrap --unshare-net` argv masking sensitive host paths."""
+    wt = Path(worktree).resolve()
+    argv: list[str] = [
+        "bwrap",
+        "--unshare-net",
+        "--die-with-parent",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+    ]
+    for mp in parse_masked_paths(mask_paths):
+        # Never mask an ancestor of the worktree itself or root '/'
+        if mp == Path("/") or wt == mp or wt.is_relative_to(mp):
+            continue
+        if not mp.exists():
+            continue
+        if mp.is_dir():
+            argv.extend(["--tmpfs", str(mp)])
+        else:
+            argv.extend(["--ro-bind", "/dev/null", str(mp)])
+    argv.extend(["--bind", str(wt), str(wt), "--chdir", str(wt), "/bin/bash", "-c", command])
+    return argv
 
 
 @dataclass(frozen=True)
@@ -72,6 +135,7 @@ def run_worktree_bash(
     timeout_sec: int = 60,
     max_output_chars: int = 12000,
     use_bwrap: bool = True,
+    mask_paths: Sequence[Path | str] | None = None,
 ) -> CommandResult:
     """Execute one stateless bash command inside `worktree` (optionally network-isolated with `bwrap`)."""
     wt = Path(worktree).resolve()
@@ -79,19 +143,21 @@ def run_worktree_bash(
 
     cmd_argv: list[str]
     sandbox_mode = "local_scrubbed"
-    if use_bwrap and shutil.which("bwrap"):
-        cmd_argv = [
-            "bwrap",
-            "--unshare-net",
-            "--die-with-parent",
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
-            "--tmpfs", "/tmp",
-            "--bind", str(wt), str(wt),
-            "--chdir", str(wt),
-            "/bin/bash", "-c", command,
-        ]
+    if use_bwrap:
+        if not shutil.which("bwrap"):
+            return CommandResult(
+                command=command,
+                returncode=126,
+                stdout="",
+                stderr=(
+                    "bwrap sandbox requested (use_bwrap=True) but 'bwrap' binary was not found; "
+                    "refusing unsandboxed execution (pass use_bwrap=False explicitly to run unsandboxed)."
+                ),
+                timed_out=False,
+                elapsed_sec=0.0,
+                sandbox_mode="bwrap_unavailable",
+            )
+        cmd_argv = build_bwrap_argv(wt, command, mask_paths=mask_paths)
         sandbox_mode = "bwrap_net_isolated"
     else:
         cmd_argv = ["/bin/bash", "-c", command]

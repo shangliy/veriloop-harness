@@ -21,13 +21,13 @@ import uuid
 
 from . import HARNESS_GEN, __version__
 from .atif import build_atif_report, utc_now_iso, write_atif_report
-from .compaction import compact_conversation, prune_observations, shorten_latest_batch, should_compact
+from .compaction import compact_conversation, inspect_prune_probe, prune_observations, shorten_latest_batch, should_compact
 from .images import Image, MAX_IMAGES
 from .llm import LLMResponse
 from .sandbox import scrubbed_env
 from .strategy import (
-    OUTPUT_LIMIT_HINT, build_initial_user_prompt, build_system_prompt,
-    passing_summary, pre_finish_check, step_nudge,
+    EMPTY_REPLY_HINT, FINISH_GATE_ENABLED, OUTPUT_LIMIT_HINT, build_initial_user_prompt, build_system_prompt,
+    has_source_change, passing_summary, pre_finish_check, step_nudge,
 )
 from .tools import TOOL_SCHEMAS, execute_tool
 
@@ -58,7 +58,12 @@ class HarnessConfig:
     use_bwrap: bool = True
     allow_images: bool = False
     require_non_empty_diff: bool = False
+    require_source_change: bool = False
     max_overflow_retries: int = 3
+    empty_reply_policy: str = "finish"
+    prune_policy: str = "every_8"
+    mask_paths: tuple[str, ...] = ()
+    confine_to_worktree: bool = True
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,7 @@ class SolveResult:
     compactions: int = 0
     trajectory: tuple[dict[str, Any], ...] = ()
     atif_path: str = ""
+    decision_stream: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -171,6 +177,14 @@ def solve_task(
     recovering = hint_logged = False
     finish_gate_used = False
     empty_diff_nudges = 0
+    source_change_nudges = 0
+    empty_reply_retries = 0
+    awaiting_empty_reply_recovery = False
+    empty_reply_limit = {"finish": 0, "retry_1": 1, "retry_2": 2}.get(config.empty_reply_policy)
+    if empty_reply_limit is None:
+        raise ValueError(f"Unsupported empty_reply_policy: {config.empty_reply_policy!r}")
+    if config.prune_policy not in ("every_8", "off", "breakeven"):
+        raise ValueError(f"Unsupported prune_policy: {config.prune_policy!r}")
     exit_reason = "max_steps_reached"
     final_message = ""
     steps = 0
@@ -179,6 +193,11 @@ def solve_task(
     previous_batch = None
     streak = 0
     pruned_count = removed_chars = 0
+    decision_frames: list[dict[str, Any]] = []
+    stream_lossless = config.max_steps > 0
+    first_edit_step: int | None = None
+    verification_steps: list[int] = []
+    last_limit_step = 0
 
     def charge_summary(info: dict[str, Any]) -> None:
         nonlocal compactions, last_prompt_tokens, cost_usd, in_tok, cached_tok, out_tok, think_tok
@@ -192,17 +211,49 @@ def solve_task(
         think_tok += usage["thinking_tokens"]
 
     while True:
+        if steps > 0 and stream_lossless and last_limit_step != steps:
+            decision_frames.append({"step": steps, "kind": "limit"})
+            last_limit_step = steps
         if config.max_steps > 0 and steps >= config.max_steps:
             exit_reason = "max_steps_reached"
+            if stream_lossless and steps > 0 and decision_frames and decision_frames[-1]["kind"] == "limit":
+                decision_frames.append({"step": steps, "kind": "end", "reason": "cap"})
+            else:
+                stream_lossless = False
             break
         if config.task_timeout_sec > 0 and (time.monotonic() - t0) >= config.task_timeout_sec:
             exit_reason = "task_timeout"
+            if stream_lossless and steps > 0 and decision_frames and decision_frames[-1]["kind"] == "limit":
+                decision_frames.append({"step": steps, "kind": "end", "reason": "timeout"})
+            else:
+                stream_lossless = False
             break
         if config.cost_limit_usd > 0.0 and cost_usd >= config.cost_limit_usd:
             exit_reason = "cost_limit_reached"
+            if stream_lossless and steps > 0 and decision_frames and decision_frames[-1]["kind"] == "limit":
+                decision_frames.append({"step": steps, "kind": "end", "reason": "cost"})
+            else:
+                stream_lossless = False
             break
 
-        messages, count, saved = prune_observations(messages, steps)
+        prune_probe = inspect_prune_probe(messages, steps, max_steps=config.max_steps)
+        if prune_probe is not None and trajectory:
+            trajectory[-1]["prune_probe"] = prune_probe
+            trajectory[-1].setdefault("prune_probes", []).append(dict(prune_probe))
+        if prune_probe is not None and steps > 0 and stream_lossless:
+            decision_frames.append(
+                {
+                    "step": steps,
+                    "kind": "prune",
+                    "policy": config.prune_policy,
+                    "tokens_removed": int(prune_probe["tokens_removed"]),
+                    "tokens_after_first_edit": int(prune_probe["tokens_after_first_edit"]),
+                    "turns_left": config.max_steps - steps,
+                }
+            )
+        messages, count, saved = prune_observations(
+            messages, steps, policy=config.prune_policy, max_steps=config.max_steps
+        )
         if count:
             pruned_count += count
             removed_chars += saved
@@ -222,9 +273,17 @@ def solve_task(
                 trajectory.append({"step": steps, "compaction": c_info})
                 if config.cost_limit_usd > 0 and cost_usd >= config.cost_limit_usd:
                     exit_reason = "cost_limit_reached"
+                    if stream_lossless and steps > 0 and decision_frames and decision_frames[-1]["kind"] == "limit":
+                        decision_frames.append({"step": steps, "kind": "end", "reason": "cost"})
+                    else:
+                        stream_lossless = False
                     break
                 if config.task_timeout_sec > 0 and time.monotonic() - t0 >= config.task_timeout_sec:
                     exit_reason = "task_timeout"
+                    if stream_lossless and steps > 0 and decision_frames and decision_frames[-1]["kind"] == "limit":
+                        decision_frames.append({"step": steps, "kind": "end", "reason": "timeout"})
+                    else:
+                        stream_lossless = False
                     break
 
         # Redeliver the transient hint on transport retries, log it once.
@@ -249,9 +308,11 @@ def solve_task(
             overflow_retries += 1
             if config.cost_limit_usd > 0 and cost_usd >= config.cost_limit_usd:
                 exit_reason = "cost_limit_reached"
+                stream_lossless = False
                 break
             if config.task_timeout_sec > 0 and time.monotonic() - t0 >= config.task_timeout_sec:
                 exit_reason = "task_timeout"
+                stream_lossless = False
                 break
             messages, c_info = compact_conversation(
                 llm=llm, system_prompt=system_prompt, messages=messages, keep_recent_turns=2,
@@ -299,6 +360,9 @@ def solve_task(
                 status = error.partition(":")[0]
                 error = status if status.startswith("http_") and status[5:].isdigit() else "text_retry_failed"
             trajectory.append({"step": steps, "error": error, "cost_usd": resp.cost_usd})
+            if stream_lossless:
+                decision_frames.append({"step": steps, "kind": "continue"})
+                decision_frames.append({"step": steps, "kind": "end", "reason": "other"})
             exit_reason = f"llm_error:{error[:120]}"
             break
 
@@ -317,7 +381,11 @@ def solve_task(
                                "discarded_calls": len(resp.tool_calls), "cost_usd": resp.cost_usd})
             atif_steps.append({"timestamp": utc_now_iso(), "source": "agent",
                                "message": "[Reply discarded at output limit]", "metrics": step_metrics})
+            if stream_lossless:
+                decision_frames.append({"step": steps, "kind": "continue"})
             if recovering:
+                if stream_lossless:
+                    decision_frames.append({"step": steps, "kind": "end", "reason": "other"})
                 exit_reason = "llm_error:output_truncated"
                 break
             recovering = True
@@ -353,6 +421,14 @@ def solve_task(
         if not resp.tool_calls:
             previous_batch = None
             final_message = resp.text
+            raw_reason = (resp.finish_reason or "").strip().casefold()
+            norm_reason = (
+                "stop" if raw_reason in ("stop", "end_turn") else
+                "length" if raw_reason in ("length", "max_tokens") else
+                "malformed_call" if "malformed" in raw_reason else
+                "safety" if "safety" in raw_reason or "recitation" in raw_reason else
+                "unknown" if not raw_reason else "other"
+            )
             atif_steps.append(
                 {
                     "timestamp": utc_now_iso(),
@@ -363,7 +439,57 @@ def solve_task(
                     "metrics": step_metrics,
                 }
             )
-            draft_patch = extract_git_diff(wt) if config.require_non_empty_diff else ""
+            draft_patch = extract_git_diff(wt)
+            src_changed = has_source_change(draft_patch)
+            is_empty = not resp.text.strip()
+            diff_blocked = bool(config.require_non_empty_diff and empty_diff_nudges < 2 and not draft_patch.strip())
+            if stream_lossless:
+                decision_frames.append(
+                    {
+                        "step": steps,
+                        "kind": "finish",
+                        "voluntary": True,
+                        "empty": is_empty,
+                        "retries_used": empty_reply_retries,
+                        "retry_policy": config.empty_reply_policy,
+                        "diff_blocked": diff_blocked,
+                        "source_changed": src_changed,
+                        "source_enabled": bool(config.require_source_change),
+                        "nudge_used": source_change_nudges >= 1,
+                        "review_pending": bool(FINISH_GATE_ENABLED and not finish_gate_used),
+                        "turns_left": config.max_steps - steps,
+                    }
+                )
+            if is_empty:
+                has_capacity = config.max_steps <= 0 or steps < config.max_steps
+                if has_capacity:
+                    will_retry = empty_reply_retries < empty_reply_limit
+                    trajectory.append(
+                        {
+                            "step": steps,
+                            "finish_attempt": True,
+                            "finish_allowed": False if will_retry else True,
+                            "finish_reason": norm_reason,
+                            "empty_reply_probe": {
+                                "step": steps,
+                                "retries_used": empty_reply_retries,
+                                "finish_reason": norm_reason,
+                            },
+                            "source_changed": src_changed,
+                            "assistant_excerpt": "",
+                            "reject_feedback": EMPTY_REPLY_HINT[:300] if will_retry else "",
+                        }
+                    )
+                    if will_retry:
+                        empty_reply_retries += 1
+                        awaiting_empty_reply_recovery = True
+                        messages.append({"role": "user", "content": EMPTY_REPLY_HINT})
+                        atif_steps.append({"timestamp": utc_now_iso(), "source": "user", "message": EMPTY_REPLY_HINT})
+                        continue
+            recovered_empty = False
+            if awaiting_empty_reply_recovery and resp.text.strip():
+                recovered_empty = True
+                awaiting_empty_reply_recovery = False
             allow, fb = pre_finish_check(
                 worktree=wt,
                 patch_text=draft_patch,
@@ -371,23 +497,35 @@ def solve_task(
                 max_steps=config.max_steps,
                 finish_gate_used=finish_gate_used,
                 require_non_empty_diff=config.require_non_empty_diff and empty_diff_nudges < 2,
+                require_source_change=config.require_source_change and source_change_nudges < 1,
                 repo=repo,
                 python_exe=python_exe,
             )
-            trajectory.append(
-                {
+            if resp.text.strip() or (config.max_steps > 0 and steps >= config.max_steps):
+                entry_fin: dict[str, Any] = {
                     "step": steps,
                     "finish_attempt": True,
                     "finish_allowed": allow,
+                    "finish_reason": norm_reason,
+                    "source_changed": src_changed,
                     "assistant_excerpt": resp.text[:400],
                     "reject_feedback": fb[:300],
                 }
-            )
+                if recovered_empty:
+                    entry_fin["empty_reply_recovered"] = True
+                trajectory.append(entry_fin)
+            elif not allow:
+                trajectory[-1]["finish_allowed"] = False
+                trajectory[-1]["reject_feedback"] = fb[:300]
             if allow:
+                if stream_lossless:
+                    decision_frames.append({"step": steps, "kind": "end", "reason": "accepted"})
                 exit_reason = "completed"
                 break
             if "git diff is currently empty" in fb:
                 empty_diff_nudges += 1
+            elif "No production source file has been modified" in fb:
+                source_change_nudges += 1
             else:
                 finish_gate_used = True
             messages.append({"role": "user", "content": fb})
@@ -412,6 +550,8 @@ def solve_task(
                 use_bwrap=config.use_bwrap,
                 allow_images=allow_images,
                 image_slot=len(pending) < MAX_IMAGES,
+                mask_paths=config.mask_paths,
+                confine_to_worktree=config.confine_to_worktree,
             )
             if t_res.image:
                 pending.append((tc.id, t_res.image))
@@ -448,6 +588,7 @@ def solve_task(
                     "returncode": t_res.returncode,
                     "timed_out": t_res.timed_out,
                     "elapsed_sec": t_res.elapsed_sec,
+                    "raw_chars": t_res.raw_chars,
                     "obs_excerpt": t_res.output[:400],
                 }
             )
@@ -473,7 +614,34 @@ def solve_task(
                 "metrics": step_metrics,
             }
         )
-        trajectory.append({"step": steps, "actions": traj_actions})
+        step_record: dict[str, Any] = {"step": steps, "actions": traj_actions}
+        if awaiting_empty_reply_recovery:
+            if any(not a["is_error"] or a["tool"] == "bash" for a in traj_actions):
+                step_record["empty_reply_recovered"] = True
+                awaiting_empty_reply_recovery = False
+        if not was_edited and edited:
+            if first_edit:
+                first_edit_step = steps
+            else:
+                stream_lossless = False
+        if first_edit_step is not None and steps > first_edit_step:
+            if any(
+                a["tool"] == "bash" and any(k in a["args_excerpt"] for k in ("pytest", "runtests", "unittest"))
+                for a in traj_actions
+            ):
+                verification_steps.append(steps)
+        if stream_lossless:
+            decision_frames.append(
+                {
+                    "step": steps,
+                    "kind": "tools",
+                    "edited": bool(edited),
+                    "first_edit": bool(first_edit),
+                    "repeated": bool(streak == 2),
+                    "passed": bool(passed),
+                }
+            )
+        trajectory.append(step_record)
 
         nudge = step_nudge(
             step=steps,
@@ -514,6 +682,15 @@ def solve_task(
         )
         written_atif = str(write_atif_report(atif_out, report))
 
+    decision_stream_out = (
+        {
+            "frames": decision_frames,
+            "first_edit_step": first_edit_step,
+            "verification_steps": verification_steps,
+        }
+        if (stream_lossless and decision_frames)
+        else None
+    )
     return SolveResult(
         task_id=task_id,
         model=getattr(llm, "model", "unknown"),
@@ -533,4 +710,5 @@ def solve_task(
         compactions=compactions,
         trajectory=tuple(trajectory),
         atif_path=written_atif,
+        decision_stream=decision_stream_out,
     )

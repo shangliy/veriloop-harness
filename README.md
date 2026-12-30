@@ -86,6 +86,14 @@ Pre-verified submission artifacts live under [`submission/`](submission/):
 - **Harness Lens:** [`submission/harness-lens/harnesses/veriloop-harness/harness.yaml`](submission/harness-lens/harnesses/veriloop-harness/harness.yaml) & [`extract.yaml`](submission/harness-lens/harnesses/veriloop-harness/extract.yaml)
 - **Harness Leaderboard:** [`submission/harness-leaderboard/manifest.json`](submission/harness-leaderboard/manifest.json) & [`logo.svg`](submission/harness-leaderboard/logo.svg)
 
+## Security & Isolation Model (`v0.3.1`)
+
+- **Headless autonomous execution (no interactive approval gate):** `veriloop-harness` executes tool calls automatically without human confirmation prompts. Run it strictly inside an isolated container (e.g. Harbor/Docker) or with Bubblewrap (`--bwrap` / SDK default `use_bwrap=True`).
+- **Fail-closed Bubblewrap (`bwrap`) sandboxing:** When `use_bwrap=True` (SDK default) or `--bwrap` (CLI) is requested and the `bwrap` binary is unavailable, `bash` **refuses to execute** (`returncode=126`) instead of silently falling back to unsandboxed bash. Unsandboxed execution requires explicitly opting out (`use_bwrap=False` or omitting `--bwrap` inside an external container boundary).
+- **Workspace path confinement & host secret masking:** `read`, `edit`, and `write` enforce real-path containment inside `worktree` by default (`confine_to_worktree=True`), rejecting outside absolute paths, `..` traversal, and escaping symlinks (including symlinked parent directories and dangling symlinks). `mask_paths` / `VERILOOP_SANDBOX_MASK_PATHS` provide defense-in-depth across `bash`, `read`, `edit`, and `write`, and `scrubbed_env()` strips all `*KEY*`/`*TOKEN*`/`*SECRET*`/`*PASS*`/`*AUTH*`/`*CREDENTIAL*`/`*COOKIE*` env vars from child processes.
+
+---
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

@@ -15,6 +15,10 @@ OUTPUT_LIMIT_HINT = (
     "Output limit reached. Nothing from that reply ran. "
     "Send one smaller complete action or a brief final answer if verified."
 )
+EMPTY_REPLY_HINT = (
+    "Your previous reply was empty and included no tool calls. "
+    "Continue with the next tool call, or if all requirements are verified, write a brief final summary."
+)
 FINISH_GATE_ENABLED: bool = False
 FINISH_GATE_PROMPT: str = (
     "Before you finish: reread the task and verify every requirement (names, signatures, files, "
@@ -38,7 +42,9 @@ def build_system_prompt(*, cwd: str = "", repo: str = "", default_timeout_sec: i
         "- Reproduce with a focused test or inline assertion. For setup failures check the documented runner and local imports.\n"
         "- Make the smallest supported fix. Use edit with unique exact text, preserving indentation without line labels. Use write for whole files.\n"
         "- Rerun the failing check immediately after editing. Repair failures and run relevant existing tests including edge cases.\n"
-        "- Review git diff HEAD and git status --short against the task. Remove your temporary probes. Once checks pass and scope is correct, finish immediately. Report any blocked checks.\n\n"
+        "- In Git, review git diff HEAD and git status --short. Remove your temporary probes. "
+        "Compare each requirement with the final result and available checks. "
+        "Fix remaining gaps, then report what passed and what you could not verify.\n\n"
         f"{repo_line}{wd_line}"
     )
 
@@ -46,6 +52,31 @@ def build_system_prompt(*, cwd: str = "", repo: str = "", default_timeout_sec: i
 def build_initial_user_prompt(*, problem_statement: str, repo: str = "") -> str:
     """Format the initial user task prompt."""
     return problem_statement.strip()
+
+
+def has_source_change(patch_text: str) -> bool:
+    """Return True iff unified diff modifies at least one non-test, non-scratch source file."""
+    for line in (patch_text or "").splitlines():
+        if not line.startswith("+++ b/"):
+            continue
+        rel = line[6:].strip()
+        if not rel or rel == "/dev/null":
+            continue
+        parts = rel.casefold().split("/")
+        name = parts[-1]
+        dirs = parts[:-1]
+        # Skip test paths
+        if (dirs and dirs[0] in {"test", "tests", "testing"}) or any(
+            d in {"tests", "test"} for d in dirs
+        ):
+            continue
+        if name.startswith("test_") or name.endswith(("_test.py", "_tests.py")):
+            continue
+        # Skip top-level untracked/scratch probe scripts (keep real package files with a directory or tracked code)
+        if not dirs and name.endswith(".py"):
+            continue
+        return True
+    return False
 
 
 def pre_finish_check(
@@ -56,6 +87,7 @@ def pre_finish_check(
     max_steps: int,
     finish_gate_used: bool,
     require_non_empty_diff: bool = False,
+    require_source_change: bool = False,
     repo: str = "",
     python_exe: Path | str | None = None,
 ) -> tuple[bool, str]:
@@ -68,6 +100,12 @@ def pre_finish_check(
             "Your git diff is currently empty — no repository files have been modified yet. "
             "Implement the required fix in the repository and verify it before finishing."
         )
+    if require_source_change and not has_source_change(patch_text):
+        if max_steps <= 0 or step < max_steps:
+            return False, (
+                "No production source file has been modified yet (only test or scratch files changed, or diff is empty). "
+                "Apply the required fix to the relevant repository source file, verify it, and remove temporary probes before finishing."
+            )
     if FINISH_GATE_ENABLED and not finish_gate_used:
         if max_steps <= 0 or step < max_steps:
             return False, FINISH_GATE_PROMPT
@@ -96,7 +134,10 @@ def step_nudge(
     if max_steps > 0 and step >= max_steps:
         return ""
     if passed:
-        return "If these tests cover the task and the diff is clean, finish now with the results. Otherwise address the remaining gap."
+        return (
+            "Which requirements did these checks cover? Inspect or test any gaps, "
+            "fix remaining issues, then summarize the results and any blocked checks."
+        )
     if max_steps > 2 and step == max_steps - 2:
         return "2 turns remaining. Verify the fix, review the diff and remove your temporary probes."
     if repeated:

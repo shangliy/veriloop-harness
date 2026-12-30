@@ -33,6 +33,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--cost-limit", type=float, default=0.0, help="Optional USD cost cap (0 = unlimited).")
     p_exec.add_argument("--cmd-timeout", type=int, default=300, help="Default bash command timeout in seconds.")
     p_exec.add_argument("--task-timeout", type=int, default=0, help="Optional overall task timeout in seconds (0 = unlimited).")
+    p_exec.add_argument("--max-obs-chars", type=int, default=12_000, help="Max bash output chars before shaping.")
+    p_exec.add_argument("--prune-policy", choices=["every_8", "off", "breakeven"], default="every_8", help="Observation pruning policy.")
+    p_exec.add_argument("--empty-reply-policy", choices=["finish", "retry_1", "retry_2"], default="finish", help="Empty-reply handling policy.")
     p_exec.add_argument("--bwrap", action="store_true", help="Enable bwrap --unshare-net isolation around bash calls.")
     p_exec.add_argument("--atif-out", default="", help="Write Harbor ATIF-v1.7 trajectory JSON to this path.")
     p_exec.add_argument("--json-out", default="", help="Optional path for summary telemetry JSON.")
@@ -81,6 +84,9 @@ def main(argv: list[str] | None = None) -> int:
         cmd_timeout_sec=args.cmd_timeout,
         task_timeout_sec=args.task_timeout,
         context_window=args.context_window,
+        max_obs_chars=args.max_obs_chars,
+        prune_policy=args.prune_policy,
+        empty_reply_policy=args.empty_reply_policy,
         use_bwrap=bool(args.bwrap),
         allow_images=("image" in modalities),
         require_non_empty_diff=False,
