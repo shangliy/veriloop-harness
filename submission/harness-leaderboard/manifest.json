@@ -23,68 +23,76 @@
     ]
   },
   "version_command": "PYTHONPATH=<install>/src /tmp/hlb-vlh-python/bin/python3 -s -m veriloop_harness.cli --version",
-  "wire_api": "openai-chat",
+  "wire_api": "openai-chat-reasoning-content",
   "key_env": "HLB_VERILOOP_API_KEY",
-  "run": "PYTHONPATH=<install>/src /tmp/hlb-vlh-python/bin/python3 -s -m veriloop_harness.cli exec --workspace \"$PWD\" --protocol openai --base-url <base_url> --model \"<model>\" --api-key-env <key_env> --effort <effort> --context-window <context_window> --max-output-tokens <max_output_tokens> --input-modalities <input_modalities> --atif-out <logs>/trajectory.json < <task_file> > <logs>/stdout.txt 2> <logs>/stderr.txt",
+  "files": [
+    {
+      "path": "/tmp/hlb-vlh-route.json",
+      "format": "json",
+      "content": {
+        "input_modalities": "<input_modalities>"
+      }
+    }
+  ],
+  "run": "PYTHONPATH=<install>/src /tmp/hlb-vlh-python/bin/python3 -s -m veriloop_harness.cli exec --workspace \"$PWD\" --protocol openai --base-url <base_url> --model \"<model>\" --api-key-env <key_env> --effort <effort> --context-window <context_window> --max-output-tokens <max_output_tokens> --input-modalities \"$(/tmp/hlb-vlh-python/bin/python3 -s -c 'import json; print(\",\".join(json.load(open(\"/tmp/hlb-vlh-route.json\"))[\"input_modalities\"]))')\" --atif-out <logs>/trajectory.json < <task_file> > <logs>/stdout.txt 2> <logs>/stderr.txt",
   "trajectory": "atif",
   "env": {
     "VERILOOP_OUTPUT_DIR": "/tmp/veriloop-output"
   },
   "board": {
-    "command": "veriloop-harness exec --workspace \"$PWD\" --protocol openai --base-url <base_url> --model <model> --effort <effort> --context-window <context_window> --max-output-tokens <max_output_tokens> --atif-out <logs>/trajectory.json < <task_file>",
+    "command": "veriloop-harness exec --protocol openai --model <model> --effort <effort> < <task>",
     "wire_api": "Speaks OpenAI Chat Completions directly with zero third-party runtime dependencies, preserving reasoning_content across tool turns.",
     "deviations": "Runs headlessly without --bwrap inside the Harbor task container (the container is the OS boundary). No step, token, or cost caps are enforced. Native ATIF-v1.7 trajectory is written directly by the harness."
   },
   "settings": {
     "context_window": {
       "given": true,
-      "path": [
-        "run",
-        "--context-window"
-      ],
-      "assumes": "The route context window in tokens; triggers compaction at min(0.85 * w, w - 32768)."
+      "path": ["run"],
+      "assumes": "The route context window in tokens; triggers compaction at min(floor(0.85 * w), max(1024, w - 32768)).",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/compaction.py#L17-L40"
     },
     "output_limit": {
       "given": true,
-      "path": [
-        "run",
-        "--max-output-tokens"
-      ],
-      "sends": "Sends max_completion_tokens unchanged as provided by the route."
+      "path": ["run"],
+      "sends": "Sends max_completion_tokens unchanged as provided by the route.",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/llm.py#L258-L270"
     },
     "input_modalities": {
       "given": true,
-      "path": [
-        "run",
-        "--input-modalities"
-      ],
-      "assumes": "Delivers bounded PNG/baseline-JPEG images (<=1 MiB, up to 2/batch, ephemeral single-request attachment) when image modality is enabled, with automatic text-only retry and downgrade on provider refusal; omits pixels with a text notice on text-only routes."
+      "path": ["files", "/tmp/hlb-vlh-route.json", "content", "input_modalities"],
+      "assumes": "Delivers bounded PNG/baseline-JPEG images (<=1 MiB, up to 2/batch, ephemeral single-request attachment) when image modality is enabled, with automatic text-only retry and downgrade on provider refusal; omits pixels with a text notice on text-only routes.",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/images.py#L25-L120"
     },
     "compaction": {
-      "trigger": "min(floor(0.85 * context_window), context_window - 32768) or on provider context-overflow refusal.",
-      "method": "Same-model continuation checkpoint (<CONTEXT_SUMMARY>) preserving the initial task and latest tool batch, plus bounded latest-batch overflow shortening (`shorten_latest_batch`) and `length`/`MAX_TOKENS` output-cutoff recovery."
+      "trigger": "min(floor(0.85 * context_window), max(1024, context_window - 32768)) or on provider context-overflow refusal.",
+      "method": "Same-model continuation checkpoint (<CONTEXT_SUMMARY>) preserving the initial task and latest tool batch, plus bounded latest-batch overflow shortening (shorten_latest_batch) and length/MAX_TOKENS output-cutoff recovery.",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/compaction.py#L71-L165"
     },
     "effort": {
-      "path": [
-        "run",
-        "--effort"
-      ],
-      "sends": "Passes reasoning_effort unchanged on every Chat Completions request."
+      "path": ["run"],
+      "sends": "Passes reasoning_effort unchanged on every Chat Completions request.",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/llm.py#L258-L270"
     },
     "sampling": {
-      "sends": "No sampling overrides (temperature omitted by default)."
+      "sends": "No sampling overrides (temperature omitted by default).",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/llm.py#L258-L270"
     },
+    "disabled": [],
     "tools": {
-      "default": "4 canonical tools: bash, read, edit, write (with cross-harness argument aliasing and parallel tool execution)."
+      "default": "4 canonical tools: bash, read, edit, write (with cross-harness argument aliasing and parallel tool execution).",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/tools.py#L44-L133"
     },
     "instructions": {
-      "files": "Shipped system prompt + task prompt on stdin. Zero benchmark-specific instructions."
+      "files": "Shipped system prompt + task prompt on stdin. Zero benchmark-specific instructions.",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/strategy.py#L26-L48"
     },
     "permissions": {
-      "mode": "Headless auto-execution inside the disposable task container (optional --bwrap for local isolation)."
+      "mode": "Headless auto-execution inside the disposable task container (optional --bwrap for local isolation).",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/cli.py#L20-L40"
     },
     "loop": {
-      "limits": "Unlimited turns and cost by default (--max-steps 0 --cost-limit 0)."
+      "limits": "Unlimited turns and cost by default (--max-steps 0 --cost-limit 0).",
+      "source": "https://github.com/shangliy/veriloop-harness/blob/v0.3.0/src/veriloop_harness/cli.py#L30-L38"
     }
   }
 }

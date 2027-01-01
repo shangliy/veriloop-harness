@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veriloop-harness"
-version = "0.3.1"
+version = "0.3.2"
 description = "Open-source single-model coding-agent harness evolved via persona-org RSI (zero runtime dependencies, OpenAI & Gemini native tool calling, ATIF-v1.7 export)."
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

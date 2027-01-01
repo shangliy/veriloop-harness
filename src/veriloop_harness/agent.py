@@ -29,7 +29,16 @@ from .strategy import (
     EMPTY_REPLY_HINT, FINISH_GATE_ENABLED, OUTPUT_LIMIT_HINT, build_initial_user_prompt, build_system_prompt,
     has_source_change, passing_summary, pre_finish_check, step_nudge,
 )
-from .tools import TOOL_SCHEMAS, execute_tool
+from .tools import (
+    MENU_UNAVAILABLE_ERROR,
+    TOOL_INVENTORY,
+    TOOL_SCHEMAS,
+    ToolResult,
+    canonical_tool_name,
+    canonical_tool_schemas_sha256,
+    execute_tool,
+    is_verification_tool_call,
+)
 
 
 MAX_IMAGE_REFUSALS = 2
@@ -64,6 +73,7 @@ class HarnessConfig:
     prune_policy: str = "every_8"
     mask_paths: tuple[str, ...] = ()
     confine_to_worktree: bool = True
+    menu_table: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -87,10 +97,12 @@ class SolveResult:
     trajectory: tuple[dict[str, Any], ...] = ()
     atif_path: str = ""
     decision_stream: dict[str, Any] | None = None
+    menu_observations: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["trajectory"] = list(self.trajectory)
+        d["menu_observations"] = list(self.menu_observations)
         return d
 
 
@@ -198,6 +210,54 @@ def solve_task(
     first_edit_step: int | None = None
     verification_steps: list[int] = []
     last_limit_step = 0
+    menu_observations: list[dict[str, Any]] = []
+    schemas_sha256 = canonical_tool_schemas_sha256(TOOL_SCHEMAS)
+    menu_table_validated: tuple[str, ...] | None = None
+    if config.menu_table is not None:
+        mt = tuple(config.menu_table)
+        if len(mt) != 32 or any(m not in ("FULL", "READ_EDIT") for m in mt):
+            raise ValueError("menu_table must be a 32-entry tuple of 'FULL' or 'READ_EDIT'")
+        menu_table_validated = mt
+    pending_menu_step = 0
+    pending_menu_retry = 0
+    pending_menu_state: tuple[bool, bool, bool, bool, bool] | None = None
+    pending_menu_mode: str = "FULL"
+
+    def _compute_menu_state(h: int, t: int) -> tuple[bool, bool, bool, bool, bool]:
+        turns_by_step = {
+            f["step"]: f for f in decision_frames if f.get("kind") in ("tools", "finish", "continue")
+        }
+        prev = turns_by_step.get(t - 1)
+        window = h >= 12 and t == (h // 3) + 3
+        if t <= 3:
+            quiet = False
+        else:
+            quiet = True
+            for i in range(t - 3, t):
+                fr = turns_by_step.get(i)
+                if fr is None or fr["kind"] != "tools" or fr["edited"] or fr["repeated"] or fr["passed"]:
+                    quiet = False
+                    break
+        unedited = not any(
+            fr["kind"] == "tools" and fr["edited"] for s, fr in turns_by_step.items() if s < t
+        )
+        if prev and prev["kind"] == "tools":
+            rep_flag, pass_flag = bool(prev["repeated"]), bool(prev["passed"])
+        else:
+            rep_flag, pass_flag = False, False
+        return (window, quiet, unedited, rep_flag, pass_flag)
+
+    def _lookup_menu_mode(st_flags: tuple[bool, bool, bool, bool, bool]) -> str:
+        if menu_table_validated is None:
+            return "FULL"
+        idx = (
+            (int(st_flags[0]) << 4)
+            | (int(st_flags[1]) << 3)
+            | (int(st_flags[2]) << 2)
+            | (int(st_flags[3]) << 1)
+            | int(st_flags[4])
+        )
+        return menu_table_validated[idx]
 
     def charge_summary(info: dict[str, Any]) -> None:
         nonlocal compactions, last_prompt_tokens, cost_usd, in_tok, cached_tok, out_tok, think_tok
@@ -292,8 +352,36 @@ def solve_task(
             hint_logged = True
 
         steps += 1
-        resp = llm.complete(system_prompt=system_prompt, tools=TOOL_SCHEMAS,
-                            messages=_request_view(messages, pending, recovering=recovering))
+        if pending_menu_step == steps and pending_menu_state is not None:
+            pending_menu_retry += 1
+            cur_state = pending_menu_state
+            cur_mode = pending_menu_mode
+        else:
+            pending_menu_step = steps
+            pending_menu_retry = 0
+            cur_state = _compute_menu_state(config.max_steps, steps) if config.max_steps > 0 else (False, False, True, False, False)
+            cur_mode = _lookup_menu_mode(cur_state)
+            pending_menu_state = cur_state
+            pending_menu_mode = cur_mode
+        eff_allowed_tools = TOOL_INVENTORY if cur_mode == "FULL" else ("read", "edit")
+        cur_menu_obs: dict[str, Any] = {
+            "step": steps,
+            "retry": pending_menu_retry,
+            "state": list(cur_state),
+            "allowed_tools": cur_mode,
+            "schemas_sha256": schemas_sha256,
+            "blocked_calls": 0,
+            "blocked_checks": 0,
+        }
+        menu_observations.append(cur_menu_obs)
+        complete_kwargs: dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "tools": TOOL_SCHEMAS,
+            "messages": _request_view(messages, pending, recovering=recovering),
+        }
+        if menu_table_validated is not None:
+            complete_kwargs["allowed_tools"] = eff_allowed_tools
+        resp = llm.complete(**complete_kwargs)
         in_tok += resp.usage.input_tokens
         cached_tok += resp.usage.cached_tokens
         out_tok += resp.usage.output_tokens
@@ -540,19 +628,26 @@ def solve_task(
         first_edit = False
         passed = False
         for tc in resp.tool_calls:
-            t_res = execute_tool(
-                tc.name,
-                tc.arguments,
-                worktree=wt,
-                python_exe=python_exe,
-                cmd_timeout_sec=config.cmd_timeout_sec,
-                max_output_chars=config.max_obs_chars,
-                use_bwrap=config.use_bwrap,
-                allow_images=allow_images,
-                image_slot=len(pending) < MAX_IMAGES,
-                mask_paths=config.mask_paths,
-                confine_to_worktree=config.confine_to_worktree,
-            )
+            canon_name = canonical_tool_name(tc.name)
+            if menu_table_validated is not None and canon_name not in eff_allowed_tools:
+                cur_menu_obs["blocked_calls"] += 1
+                if is_verification_tool_call(tc.name, tc.arguments):
+                    cur_menu_obs["blocked_checks"] += 1
+                t_res = ToolResult(name=tc.name, output=MENU_UNAVAILABLE_ERROR, is_error=True)
+            else:
+                t_res = execute_tool(
+                    tc.name,
+                    tc.arguments,
+                    worktree=wt,
+                    python_exe=python_exe,
+                    cmd_timeout_sec=config.cmd_timeout_sec,
+                    max_output_chars=config.max_obs_chars,
+                    use_bwrap=config.use_bwrap,
+                    allow_images=allow_images,
+                    image_slot=len(pending) < MAX_IMAGES,
+                    mask_paths=config.mask_paths,
+                    confine_to_worktree=config.confine_to_worktree,
+                )
             if t_res.image:
                 pending.append((tc.id, t_res.image))
             if t_res.name == "edit" and not t_res.is_error:
@@ -711,4 +806,5 @@ def solve_task(
         trajectory=tuple(trajectory),
         atif_path=written_atif,
         decision_stream=decision_stream_out,
+        menu_observations=tuple(menu_observations),
     )

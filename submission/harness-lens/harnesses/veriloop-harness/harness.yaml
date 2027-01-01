@@ -8,7 +8,7 @@ language: "Python"
 source_kind: open
 surfaces: [ cli-tui, sdk ]
 ref: "v0.3.0"
-sha: "0000000000000000000000000000000000000000"
+sha: "0118a32cddd78295ae07603285db8aa772fa798d"
 snapshot_date: "2026-12-28"
 enabled: true
 derived_from: []

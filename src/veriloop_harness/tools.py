@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import difflib
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -137,6 +138,47 @@ _CMD_ALIASES = ("cmd", "shell_command", "script")
 _OLD_ALIASES = ("old_string", "old_text", "search", "target", "find")
 _NEW_ALIASES = ("new_string", "new_text", "replace", "replacement")
 _CONTENT_ALIASES = ("text", "file_text", "contents", "body")
+TOOL_INVENTORY: tuple[str, ...] = ("bash", "read", "edit", "write")
+MENU_UNAVAILABLE_ERROR = "Tool unavailable for this request"
+
+
+def canonical_tool_name(name: str) -> str:
+    key = (name or "").strip().lower()
+    if key in ("bash", "shell", "run_command", "exec"):
+        return "bash"
+    if key in ("read", "read_file", "view_file"):
+        return "read"
+    if key in ("edit", "edit_file", "str_replace"):
+        return "edit"
+    if key in ("write", "write_file", "create_file"):
+        return "write"
+    return key
+
+
+def is_verification_tool_call(name: str, args: Mapping[str, Any]) -> bool:
+    """Pinned call-aware classifier for denied verification commands (e.g. pytest/runtests/unittest)."""
+    if canonical_tool_name(name) != "bash":
+        return False
+    cmd = _normalize_aliases(args, "command", _CMD_ALIASES)
+    if not isinstance(cmd, str):
+        return False
+    return bool(
+        re.search(
+            r"(?:^|[\s;&|()])(?:(?:[\w./-]*python[0-9.]*\s+-m\s+)?(?:pytest|unittest)\b|(?:[\w./-]*python[0-9.]*\s+)?[\w./-]*runtests\.py\b)",
+            cmd,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def canonical_tool_schemas_bytes(tools: Sequence[Mapping[str, Any]] = TOOL_SCHEMAS) -> bytes:
+    import json
+    return json.dumps(list(tools), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def canonical_tool_schemas_sha256(tools: Sequence[Mapping[str, Any]] = TOOL_SCHEMAS) -> str:
+    import hashlib
+    return hashlib.sha256(canonical_tool_schemas_bytes(tools)).hexdigest()
 
 
 @dataclass(frozen=True)

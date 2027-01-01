@@ -6,5 +6,5 @@ Function Calling, 4 canonical tools (bash, read, edit, write), window-aware comp
 bwrap OS sandboxing, and Harbor ATIF-v1.7 trajectory export.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 HARNESS_GEN = "gen17"

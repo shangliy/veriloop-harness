@@ -248,6 +248,7 @@ class OpenAIChatClient:
         system_prompt: str,
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> LLMResponse:
         endpoint = self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
         body: dict[str, Any] = {
@@ -361,6 +362,9 @@ class OpenAIChatClient:
         )
 
 
+_GEMINI_THINKING_LEVELS = frozenset({"MINIMAL", "LOW", "MEDIUM", "HIGH"})
+
+
 class GeminiClient:
     """Native Google Gemini `generateContent` REST client with full Function Calling & thoughtSignature support."""
 
@@ -387,7 +391,15 @@ class GeminiClient:
         self._api_key = resolved_key
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens if (max_output_tokens is not None and max_output_tokens > 0) else None
-        self.reasoning_effort = reasoning_effort
+        if reasoning_effort is not None and str(reasoning_effort).strip():
+            norm_effort = str(reasoning_effort).strip().upper()
+            if norm_effort not in _GEMINI_THINKING_LEVELS:
+                raise ValueError(
+                    f"Unsupported Gemini reasoning_effort={reasoning_effort!r}; expected one of {sorted(_GEMINI_THINKING_LEVELS)}"
+                )
+            self.reasoning_effort: str | None = norm_effort
+        else:
+            self.reasoning_effort = None
         self.timeout_sec = int(timeout_sec)
         self.max_retries = int(max_retries)
 
@@ -449,12 +461,15 @@ class GeminiClient:
         system_prompt: str,
         messages: Sequence[Mapping[str, Any]],
         tools: Sequence[Mapping[str, Any]] | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> LLMResponse:
         gen_cfg: dict[str, Any] = {}
         if self.max_output_tokens is not None:
             gen_cfg["maxOutputTokens"] = self.max_output_tokens
         if self.temperature is not None:
             gen_cfg["temperature"] = float(self.temperature)
+        if self.reasoning_effort is not None:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": self.reasoning_effort}
 
         body: dict[str, Any] = {
             "contents": self._build_contents(messages),
@@ -464,6 +479,13 @@ class GeminiClient:
             body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
         if tools:
             body["tools"] = [{"functionDeclarations": [_openai_tool_to_gemini_decl(t) for t in tools]}]
+            if allowed_tools is not None:
+                body["toolConfig"] = {
+                    "functionCallingConfig": {
+                        "mode": "VALIDATED",
+                        "allowedFunctionNames": list(allowed_tools),
+                    }
+                }
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         raw_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
